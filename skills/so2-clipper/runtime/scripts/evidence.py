@@ -9,6 +9,7 @@ import numpy as np
 import media
 import review
 import store
+import workspace
 
 
 def read_bundle(path, expected_identity=None):
@@ -38,6 +39,11 @@ def bundle(path, times, root):
     if not times or any(not math.isfinite(t) or not 0 <= t < duration for t in times):
         raise ValueError('抽帧时间超出源视频')
     folder = Path(root) / store.digest([identity, times])[:24]
+    with workspace.writer(folder, wait_seconds=60):
+        return _build_bundle(path, identity, times, folder)
+
+
+def _build_bundle(path, identity, times, folder):
     manifest = folder / 'frames.json'
     if manifest.is_file():
         data, _ = read_bundle(manifest, identity)

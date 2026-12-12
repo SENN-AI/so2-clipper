@@ -119,6 +119,26 @@ class WorkflowTests(unittest.TestCase):
         data = self.cached([])
         self.assertEqual(core.needs_scan(self.cfg, data, [str(self.video)]), [])
 
+    def test_incremental_index_survives_restart_and_finalizes_to_one_v3_file(self):
+        data = self.cached([4])
+        store.save_results(self.cfg, data)
+        baseline = Path(self.cfg.result_file).read_bytes()
+        for n in (1, 2):
+            source = self.inputs / f'extra{n}.mp4'
+            shutil.copy2(self.video, source)
+            item = core.ScanResult(str(source), 'complete', hits=[n], identity=store.identity(source),
+                                   coverage=[0., 12.], phase={'checked': True})
+            store.record_scan(data, item, core.prepare_cfg(self.cfg, str(source)))
+            store.save_source(self.cfg, data, source)
+            self.assertEqual(Path(self.cfg.result_file).read_bytes(), baseline)
+            data = store.load_results(self.cfg)
+            self.assertEqual(len(data['videos']), n + 1)
+        store.save_results(self.cfg, data)
+        full = json.loads(Path(self.cfg.result_file).read_bytes())
+        self.assertEqual(full['version'], 3)
+        self.assertEqual(sorted(v['hits'] for v in full['videos'].values()), [[1], [2], [4]])
+        self.assertEqual(store.load_results(self.cfg), full)
+
     def test_v2_migration_backups_original_bytes_and_preserves_missing(self):
         p = Path(self.cfg.result_file)
         p.parent.mkdir()
@@ -386,6 +406,13 @@ class WorkflowTests(unittest.TestCase):
         samples = list(media.ffmpeg_frames(str(transport), cfg, 1, 2))
         self.assertEqual(len(samples), 3)
         self.assertEqual(samples[0][0], 1)
+        for path in (self.video, rotated, transport):
+            with self.subTest(path=path):
+                times = [0., .33, .67, 1., 1.1, 1.666667, 3.000001, 5.123, 5.888, 10.25, 10.9, 11.9]
+                frames = list(media.display_frames(path, times))
+                self.assertEqual([ts for ts, _ in frames], times)
+                for ts, frame in frames:
+                    self.assertTrue(np.array_equal(frame, media.display_frame(path, ts)), (path, ts))
 
 
 if __name__ == '__main__':

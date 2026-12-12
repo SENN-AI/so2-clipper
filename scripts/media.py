@@ -65,12 +65,56 @@ def display_frame(path, timestamp):
         command += ['-ss', str(offset)]
     command += ['-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'png', '-']
     result = subprocess.run(command, capture_output=True, timeout=60)
+    if not result.stdout and offset and timestamp > offset:
+        command = ['ffmpeg', '-v', 'error', '-i', str(path), '-ss', f'{timestamp:.6f}',
+                   '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'png', '-']
+        result = subprocess.run(command, capture_output=True, timeout=60)
     if result.returncode:
         raise ValueError(f'布局抽帧失败：{result.stderr[-400:]!r}')
+    if not result.stdout:
+        raise ValueError(f'{timestamp:.6f} 秒处无视频帧')
     frame = cv2.imdecode(np.frombuffer(result.stdout, np.uint8), cv2.IMREAD_COLOR)
     if frame is None:
         raise ValueError('布局抽帧未返回可解码画面')
     return frame
+
+
+def _batch_frames(path, times, info):
+    if len(times) == 1 or Path(path).suffix.lower() in ('.ts', '.m2ts'):
+        return None
+    anchor = math.floor(times[0])
+    offsets = [round(t - anchor, 6) for t in times]
+    terms = [f'gte(pts,round({t}/TB))*(isnan(prev_pts)+lt(prev_pts,round({t}/TB)))' for t in offsets]
+    command = ['ffmpeg', '-v', 'error', '-ss', f'{anchor:.6f}', '-t', f'{offsets[-1]+.5:.6f}',
+               '-i', str(path), '-map', '0:v:0', '-vf', "select='" + '+'.join(terms) + "'",
+               '-fps_mode', 'passthrough', '-frames:v', str(len(times)), '-threads', '1',
+               '-pix_fmt', 'bgr24', '-f', 'rawvideo', '-']
+    result = subprocess.run(command, capture_output=True, timeout=60)
+    width, height = info['width'], info['height']
+    if result.returncode or len(result.stdout) != len(times) * width * height * 3:
+        return None
+    return np.frombuffer(result.stdout, np.uint8).reshape(len(times), height, width, 3)
+
+
+def display_frames(path, times):
+    info = probe(path)
+    points = sorted(set(float(t) for t in times))
+    if any(not 0 <= t < info['duration'] for t in points):
+        raise ValueError('复核画面时间超出源视频')
+    limit = min(8, max(1, (64 << 20) // (info['width'] * info['height'] * 3)))
+    index = 0
+    while index < len(points):
+        end = index + 1
+        while end < min(index + limit, len(points)) and points[end] - points[index] <= 4:
+            end += 1
+        group = points[index:end]
+        frames = _batch_frames(path, group, info)
+        if frames is None:
+            for ts in group:
+                yield ts, display_frame(path, ts)
+        else:
+            yield from zip(group, frames)
+        index = end
 
 
 def compute_region(cfg, width, height):

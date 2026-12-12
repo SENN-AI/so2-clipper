@@ -31,6 +31,24 @@ def visual_event(ts=1., role='kill', killer='', victim='', fingerprint='01234567
 
 
 class VisualAttributionTests(unittest.TestCase):
+    def test_fast_double_matches_each_row_to_one_increment_or_stays_unresolved(self):
+        for second in (5 / 3, 2., 7 / 3):
+            with self.subTest(second=second):
+                readings = [dict(s, count=int(s['ts'] >= 1.) + int(s['ts'] >= second)) for s in samples()]
+                rows = [visual_event(), visual_event(second, fingerprint='f' * 32)]
+                hits, doubts, state = perspective.attribute(rows, [], readings, 0., 5.)
+                self.assertEqual([h['ts'] for h in hits], [1., second])
+                self.assertEqual([h['attribution']['counter_evidence'] for h in hits], state['pulses'])
+                self.assertFalse(doubts)
+        rows = [visual_event(), visual_event(1.5), visual_event(2.)]
+        hits, doubts, _ = perspective.attribute(rows, [], samples(), 0., 5.)
+        self.assertFalse(hits)
+        self.assertTrue(doubts)
+        two_pulses = [dict(s, count=int(s['ts'] >= 1) + int(s['ts'] >= 2)) for s in samples()]
+        hits, doubts, _ = perspective.attribute([visual_event(1.5)], [], two_pulses, 0., 5.)
+        self.assertFalse(hits)
+        self.assertTrue(doubts)
+
     def test_visual_version_invalidates_auto_scans_and_keeps_keyword_cache_compatible(self):
         auto = config.load_config(['--profile', 'pc', '--identity-mode', 'auto'])
         named = config.load_config(['--profile', 'pc', '--identity-mode', 'keywords', '--keywords', 'Player'])
@@ -114,6 +132,30 @@ class VisualAttributionTests(unittest.TestCase):
         self.assertEqual(trusted[0]['attribution']['counter_evidence']['after'], 1)
         self.assertEqual(doubts, [])
         self.assertEqual(len(state['pulses']), 1)
+
+    def test_spectator_switch_only_accepts_two_matching_reads_inside_the_old_view(self):
+        import spectator_recheck
+        old = dict(avatar(), appearance='abcdef01', color=[100, 94, 90])
+        moved = dict(old, center=[.38, .35])
+        evidence = dict(selected_row=[1001, 1117], counter=dict(confidence=.98))
+        series = [dict(s, avatar=old, counter_evidence=evidence) for s in samples(mode='spectator')[:4]]
+        switched = dict(series[-1], avatar=moved, count=5, ts=4/3)
+        self.assertTrue(spectator_recheck.needs_check(series, switched))
+        for last in (dict(switched, avatar=old), dict(switched, avatar=None), dict(switched, ts=3.)):
+            self.assertFalse(spectator_recheck.needs_check(series, last))
+        for count in (0, 2, None):
+            self.assertFalse(spectator_recheck.needs_check(series[:-1] + [dict(series[-1], count=count)], switched))
+        first, last = [dict(series[-1], ts=t) for t in (1.083, 1.25)]
+        for bad in (dict(last, avatar=moved), dict(last, count=2), dict(last, ts=1.5), first,
+                    dict(last, counter_evidence={}), dict(last, avatar=dict(old, appearance='12345678'))):
+            self.assertIsNone(spectator_recheck.confirm(series[-1], switched, [first, bad]))
+        confirmed = spectator_recheck.confirm(series[-1], switched, [first, last])
+        hits, doubts, state = perspective.attribute([], [], series + [confirmed, switched], 0., 2.)
+        self.assertEqual([hit['ts'] for hit in hits], [1.])
+        self.assertEqual(hits[0]['view_id'], state['views'][0]['id'])
+        self.assertFalse(doubts)
+        rechecks = state['pulses'][0]['counter_evidence']['rechecks']
+        self.assertEqual([r['ts'] for r in rechecks], [1.083, 1.25])
 
     def test_spectator_killer_is_separate_from_recording_owners_assist(self):
         local_assist = visual_event(role='assist', killer='Teammate', victim='Enemy')
@@ -228,6 +270,19 @@ class VisualAttributionTests(unittest.TestCase):
 
 
 class VisualRowTrackingTests(unittest.TestCase):
+    def test_replaying_same_observation_cannot_name_an_anonymous_actor(self):
+        row = self.hit()
+        row[-1].update(killer='Player', victim='Other', name_confidence=.97)
+        events = []
+        for ts, hit in ((1., row), (4/3, self.hit()), (1., row), (4/3, self.hit())):
+            core.observe_hits(events, [], [hit], ts, self.cfg)
+        hits, doubts, _ = perspective.attribute(events, [], samples(), 0., 5.)
+        self.assertEqual(len(hits), 1)
+        self.assertFalse(doubts)
+        self.assertFalse(hits[0]['actor_named'])
+        self.assertEqual(hits[0]['name_observations'], {'player': 1})
+        self.assertEqual(hits[0]['visual_roles'], {'kill': 2})
+
     def setUp(self):
         self.cfg = config.load_config(['--identity-mode', 'auto', '--profile', 'pc'])
 

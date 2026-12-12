@@ -1,8 +1,10 @@
 """素材身份、版本化扫描结果与原子持久化。只在调用方完成落盘后清理断点。"""
 import hashlib
 import json
+import logging
 import os
 import shutil
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -57,7 +59,7 @@ def atomic_json(path, value):
     os.replace(part, p)
 
 
-def load_results(cfg):
+def _load_index(cfg):
     p = Path(cfg.result_file)
     if not p.exists():
         legacy = Path(cfg.output_dir) / 'scan_results.json'
@@ -78,6 +80,43 @@ def load_results(cfg):
             'legacy_videos': legacy, 'migration': {'from_version': 2}}
 
 
+def _delta_folder(cfg, generation):
+    return Path(cfg.result_file).parent / 'tmp' / 'scan-index' / digest(generation)
+
+
+def load_results(cfg):
+    path = Path(cfg.result_file)
+    for _ in range(3):
+        stamp = identity(path) if path.is_file() else None
+        data = _load_index(cfg)
+        generation = data.get('index_generation')
+        if not generation:
+            return data
+        try:
+            for delta in _delta_folder(cfg, generation).glob('*.json'):
+                saved = json.loads(delta.read_text(encoding='utf-8'))
+                if saved.get('generation') != generation or saved.get('source_id') != delta.stem:
+                    raise ValueError(f'扫描增量与当前索引不符：{delta}')
+                data['videos'][delta.stem] = saved['entry']
+                data['updated_at'] = max(data['updated_at'], saved['at'])
+        except FileNotFoundError:
+            continue
+        if stamp == identity(path):
+            return data
+    raise ValueError('索引正在切换版本，请稍后读取')
+
+
+def save_source(cfg, results, path):
+    generation = results.get('index_generation')
+    if not generation:
+        save_results(cfg, results)
+        return
+    key = source_path_id(path)
+    saved = {'generation': generation, 'source_id': key, 'at': now().isoformat(timespec='seconds'),
+             'entry': results['videos'][key]}
+    atomic_json(_delta_folder(cfg, generation) / f'{key}.json', saved)
+
+
 def save_results(cfg, results):
     p = Path(cfg.result_file)
     if p.exists() and results.get('migration') and not results['migration'].get('backup'):
@@ -86,8 +125,21 @@ def save_results(cfg, results):
         backup.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(p, backup)
         results['migration']['backup'] = str(backup)
-    results['updated_at'] = now().isoformat(timespec='seconds')
-    atomic_json(p, results)
+    previous = results.get('index_generation')
+    current = dict(results, index_generation=uuid.uuid4().hex, updated_at=now().isoformat(timespec='seconds'))
+    atomic_json(p, current)
+    results.update(current)
+    if previous:
+        folder = _delta_folder(cfg, previous)
+        if folder.is_dir() and folder.resolve().is_relative_to(p.resolve().parent):
+            try:
+                for delta in folder.glob('*.json'):
+                    if (delta.stem in current['videos'] and len(delta.stem) == 64
+                            and all(c in '0123456789abcdef' for c in delta.stem)):
+                        delta.unlink(missing_ok=True)
+                folder.rmdir()
+            except OSError as error:
+                logging.warning('索引已保存，旧增量稍后清理：%s', error)
 
 
 def scan_payload(cfg):
@@ -113,16 +165,33 @@ def cfg_fingerprint(cfg):
     return digest(scan_payload(cfg))
 
 
-def cache_valid(entry, path, cfg):
+def _valid_scan(entry, revision, duration, fingerprint, require_phase):
     if not entry or entry.get('status') != 'complete' or entry.get('origin') == 'manual':
         return False
-    if entry.get('last_attempt', {}).get('status') in ('failed', 'needs_review'):
+    if entry.get('last_attempt', {}).get('status', 'complete') != 'complete':
         return False
-    if cfg.filter_warmup and not entry.get('phase', {}).get('checked'):
+    if require_phase and not entry.get('phase', {}).get('checked'):
         return False
-    return (entry.get('identity') == identity(path)
-            and entry.get('cfg_fingerprint') == cfg_fingerprint(cfg)
-            and entry.get('coverage') == [0.0, cfg.media_info['duration']])
+    return (entry.get('identity') == revision and entry.get('cfg_fingerprint') == fingerprint
+            and entry.get('coverage') == [0.0, duration])
+
+
+def cache_valid(entry, path, cfg):
+    return _valid_scan(entry, identity(path), cfg.media_info['duration'], cfg_fingerprint(cfg), cfg.filter_warmup)
+
+
+def delivery_scan_valid(entry, revision, duration, settings):
+    import perspective
+    if not settings or settings.get('detection_version') != DETECTION_VERSION:
+        return False
+    if settings.get('identity_mode') == 'auto' and settings.get('perspective_version') != perspective.VERSION:
+        return False
+    phase = settings.get('warmup', {})
+    if not phase.get('enabled'):
+        return False
+    current = dict(phase, region=config.WARMUP_REGION, timer_region=config.WARMUP_TIMER_REGIONS.get(settings['profile']),
+                   interval=config.WARMUP_INTERVAL, min_conf=config.WARMUP_MIN_CONF)
+    return _valid_scan(entry, revision, duration, digest(dict(settings, warmup=current)), True)
 
 
 def record_scan(results, outcome, cfg):
