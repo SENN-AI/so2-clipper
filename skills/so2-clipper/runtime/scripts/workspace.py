@@ -4,6 +4,7 @@ import hashlib
 import os
 import shutil
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -26,7 +27,7 @@ def report_dir(cfg):
 
 
 @contextmanager
-def writer(state_dir):
+def writer(state_dir, *, wait_seconds=0):
     """同一状态目录只允许一个写入者，进程退出由系统释放锁。"""
     path = Path(state_dir) / 'writer.lock'
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -36,15 +37,20 @@ def writer(state_dir):
             stream.write(b'0')
             stream.flush()
         stream.seek(0)
-        try:
-            if os.name == 'nt':
-                import msvcrt
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            raise ValueError('同一状态目录已有写入者，请跟踪当前任务，不并行重跑') from error
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as error:
+                if time.monotonic() >= deadline:
+                    raise ValueError('同一状态目录已有写入者，请跟踪当前任务，不并行重跑') from error
+                time.sleep(.05)
         try:
             yield
         finally:

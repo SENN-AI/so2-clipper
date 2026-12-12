@@ -421,6 +421,7 @@ def main():
     print(f"\n{'='*50}\n结果: {PASS} 通过, {FAIL} 失败")
     import unittest
     suite = unittest.defaultTestLoader.discover(str(ROOT), pattern='test_workflow.py')
+    suite.addTests(unittest.defaultTestLoader.discover(str(ROOT), pattern='test_real_windows.py'))
     suite.addTests(unittest.defaultTestLoader.discover(str(ROOT), pattern='test_warmup.py'))
     suite.addTests(unittest.defaultTestLoader.discover(str(ROOT), pattern='test_perspective.py'))
     suite.addTests(unittest.defaultTestLoader.discover(str(ROOT), pattern='test_visual_feed.py'))

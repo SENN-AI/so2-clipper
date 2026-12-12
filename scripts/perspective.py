@@ -10,7 +10,7 @@ import numpy as np
 
 import visual_feed
 
-VERSION = 7
+VERSION = 9
 AVATAR_REGION = (.24, .0, .76, .085)
 LIVE_AVATAR_REGION = (.24, .085, .76, .18)
 FEEDBACK_REGION = (.42, .78, .61, .99)
@@ -194,7 +194,10 @@ def highlight_rects(roi):
 
 def classify_feed(boxes, cfg, x1, max_x, roi):
     """像素行负责发现和角色；OCR 只附加名字，不决定这条行是否存在。"""
-    visual_rows = visual_feed.analyze(roi)
+    return classify_rows(boxes, x1, max_x, visual_feed.analyze(roi))
+
+
+def classify_rows(boxes, x1, max_x, visual_rows):
     accepted, review = [], []
     for row in visual_rows:
         rx, ry, rw, rh = row['rect']

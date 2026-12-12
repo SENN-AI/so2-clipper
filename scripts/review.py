@@ -23,12 +23,9 @@ def frame_bundle(path, times, output):
     folder = Path(output).resolve()
     folder.mkdir(parents=True, exist_ok=True)
     frames = []
-    duration = media.probe(path)['duration']
-    for timestamp in sorted(set(float(t) for t in times)):
-        if not 0 <= timestamp < duration:
-            raise ValueError('复核画面时间超出源视频')
-        frame = media.display_frame(path, timestamp)
-        target = folder / f'{store.digest(identity)[:12]}_{timestamp:.3f}.jpg'
+    prefix = store.digest(identity)[:12]
+    for timestamp, frame in media.display_frames(path, times):
+        target = folder / f'{prefix}_{timestamp:.6f}.jpg'
         cv2.imencode('.jpg', frame)[1].tofile(target)
         frames.append({'ts': timestamp, 'path': str(target),
                        'sha256': store.file_sha256(target)})

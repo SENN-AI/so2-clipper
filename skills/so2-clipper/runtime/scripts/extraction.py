@@ -2,10 +2,12 @@
 import os
 import subprocess
 import time
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import clip_files
 import media
 import store
 import workspace
@@ -26,6 +28,7 @@ class ClipResult:
     event_ids: list = field(default_factory=list)
     actor: str | None = None
     view_id: str | None = None
+    output_identity: dict = field(default_factory=dict)
 
 
 def extraction_settings(cfg):
@@ -201,8 +204,11 @@ def extract_segment(video_path, start, end, out_path, cfg, kill_count=0, key=Non
         validation = validate_clip(part, end-start, source)
         if before != store.identity(video_path):
             raise ValueError('提取期间源视频发生变化')
+        if key:
+            clip_files.record(cfg, key, out_path, kill_count, store.file_sha256(part))
         workspace.publish(part, out_path, cfg.output_dir)
-        print(f'  新增并校验通过：{out_path.name}', flush=True)
+        if key:
+            print(f'  新增并校验通过：{out_path.name}', flush=True)
         return ClipResult('generated', start, end, kill_count, str(out_path), key,
                           validation=validation, elapsed_seconds=time.monotonic()-t0,
                           settings=extraction_settings(cfg))
@@ -216,6 +222,20 @@ def extract_segment(video_path, start, end, out_path, cfg, kill_count=0, key=Non
 _ffmpeg_extract = extract_segment
 
 
+def _verify_legacy(video_path, start, end, cfg, key, old, prior):
+    Path(cfg.tmp_dir).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cfg.tmp_dir, prefix='verify-legacy-') as tmp:
+        reference = Path(tmp) / 'reference.mp4'
+        outcome = extract_segment(video_path, start, end, reference, cfg)
+        if outcome.status != 'generated':
+            raise ValueError(f'历史片段复验失败，原文件保留：{outcome.error}')
+        digest = store.file_sha256(reference)
+    if store.file_sha256(old) != digest:
+        raise ValueError('历史片段与相同参数重新提取的内容不符，原文件保留')
+    clip_files.record(cfg, key, old, prior['kill_count'], digest)
+    return dict(prior, sha256=digest)
+
+
 def extract_clips(video_path, hits, cfg, previous=None, phase_intervals=None, *, events=None, views=None):
     info = media.probe(video_path)
     source_identity = store.identity(video_path)
@@ -226,7 +246,7 @@ def extract_clips(video_path, hits, cfg, previous=None, phase_intervals=None, *,
                   for a, b, c in group_kills(hits, cfg, info['duration'], phase_intervals)]
     out_dir = Path(cfg.output_dir) / (getattr(cfg, 'run_date', None) or store.now(cfg).strftime('%Y-%m-%d'))
     cached = {c.get('key'): c for c in previous or [] if c.get('status') in ('generated', 'reused')}
-    results, jobs = [], []
+    results, jobs, moves = [], [], []
     settings = extraction_settings(cfg)
     for group in groups:
         start, end, count = group['start'], group['end'], group['count']
@@ -239,21 +259,32 @@ def extract_clips(video_path, hits, cfg, previous=None, phase_intervals=None, *,
         name = (f'{Path(video_path).stem}_{store.source_path_id(video_path)[:12]}_'
                 f'{count}kill_{start:.3f}s-{end:.3f}s_{key[:16]}.mp4')
         path = out_dir / name
-        prior = cached.get(key)
-        if prior and prior.get('path'):
-            old = Path(prior['path'])
-            if _clip_ok(old, end-start, info):
-                print(f'  复用已有片段：{old.name}', flush=True)
-                results.append(ClipResult('reused', start, end, count, str(old), key,
-                                          validation=prior.get('validation', {}), settings=settings))
-                for name, value in metadata.items():
-                    setattr(results[-1], name, value)
-                continue
-        # 清单落盘前中断时，同名已校验文件仍可恢复，避免再次编码。
-        if path.is_file() and _clip_ok(path, end-start, info):
-            results.append(ClipResult('reused', start, end, count, str(path), key, settings=settings, **metadata))
-        else:
+        old, prior = clip_files.locate(cfg, key, path, cached.get(key))
+        if prior and not _clip_ok(old, end-start, info):
+            if _clip_ok(old):
+                raise ValueError('登记后成片的媒体信息与源录像不符，已保留原文件')
+            clip_files.preserve_damaged(cfg, old, path, prior)
+            prior = None
+        if not prior:
             jobs.append((start, end, count, path, key, metadata))
+            continue
+        if not prior.get('output_identity') and not prior.get('sha256'):
+            prior = _verify_legacy(video_path, start, end, cfg, key, old, prior)
+        identity = clip_files.verify(old, prior)
+        if prior.get('kill_count') != count:
+            prefix, suffix = name.rsplit(f'_{count}kill_', 1)
+            expected = f'{prefix}_{prior.get("kill_count")}kill_{suffix}'
+            if old.name != expected or old.resolve().parent.parent != Path(cfg.output_dir).resolve() or not identity:
+                raise ValueError('旧片身份或命名不符，保留原文件')
+            revised = old.with_name(path.name)
+            if revised.exists():
+                raise ValueError('修订文件名已存在，保留原文件')
+            moves.append((old, revised, identity, key, prior['kill_count'], count))
+            old = revised
+        print(f'  复用已有片段：{old.name}', flush=True)
+        results.append(ClipResult('reused', start, end, count, str(old), key,
+                                  validation=prior.get('validation', {}), settings=settings,
+                                  output_identity=identity, **metadata))
     with ThreadPoolExecutor(max_workers=cfg.extract_workers) as pool:
         tasks = {pool.submit(extract_segment, video_path, s, e, str(p), cfg, count, key): metadata
                  for s, e, count, p, key, metadata in jobs}
@@ -262,4 +293,8 @@ def extract_clips(video_path, hits, cfg, previous=None, phase_intervals=None, *,
             for name, value in tasks[task].items():
                 setattr(result, name, value)
             results.append(result)
+    clip_files.rename_all(cfg, moves)
+    for result in results:
+        if result.status == 'generated' or result.output_identity:
+            result.output_identity = store.identity(result.path)
     return sorted(results, key=lambda item: item.start)

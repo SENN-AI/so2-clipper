@@ -1,5 +1,7 @@
 """Attribute visual rows/counter changes without requiring a readable nickname."""
 import re
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
 
 from perspective import _same_avatar, canonical_views, normalize
 import store
@@ -39,6 +41,36 @@ def _view_name(view, matches):
         view['identity_conflict'] = True
 
 
+def _match_rows(rows, pulses):
+    rows = sorted(rows, key=lambda row: row['ts'])
+    times = [row['ts'] for row in rows]
+    groups = []
+    for pulse in sorted(pulses, key=lambda p: p['ts']):
+        lo = bisect_left(times, pulse['ts'] - 1.05)
+        hi = bisect_right(times, pulse['ts'] + 1.05)
+        if lo == hi:
+            continue
+        if not groups or lo >= groups[-1][1]:
+            groups.append((lo, hi, [pulse]))
+        else:
+            left, _, cluster = groups[-1]
+            cluster.append(pulse)
+            groups[-1] = (left, hi, cluster)
+
+    # 共享播报的计数必须整组按顺序对齐，不能让第一条计数抢走后面的证据。
+    for lo, hi, cluster in groups:
+        if any(p.get('timing_unconfirmed') for p in cluster):
+            continue
+        if sum(p['count'] for p in cluster) != hi - lo:
+            continue
+        ordered = [p for p in cluster for _ in range(p['count'])]
+        if any(abs(t - p['ts']) > 1.05 for t, p in zip(times[lo:hi], ordered)):
+            continue
+        if any(times[i] == times[i-1] and ordered[i-lo] is not ordered[i-lo-1] for i in range(lo+1, hi)):
+            continue
+        yield from zip(rows[lo:hi], ordered)
+
+
 def attribute_visual(events, review, views, pulses, start, end):
     """Bind visual rows to independently observed kills, without requiring a name."""
     by_id = {v['id']: v for v in views}
@@ -47,6 +79,7 @@ def attribute_visual(events, review, views, pulses, start, end):
         return next((v for v in reversed(views) if v['start'] <= ts < v['end']), None)
 
     eligible, doubts, others = [], list(review), []
+    rows_by_view = defaultdict(list)
     for view in views:
         pending = view.get('pending_counter')
         if pending:
@@ -64,40 +97,29 @@ def attribute_visual(events, review, views, pulses, start, end):
                 doubts.append(dict(event, reason='unknown_view_identity'))
             else:
                 eligible.append(event)
+                rows_by_view[view['id']].append(event)
         elif event.get('local_highlight'):
             doubts.append(dict(event, reason='visual_role_unconfirmed' if view else 'unknown_view_identity'))
         else:
             others.append(event)
 
-    linked, names, used = {}, {}, set()
+    linked, names, matched = {}, defaultdict(list), set()
+    pulses_by_view = defaultdict(list)
+    for pulse in pulses:
+        pulses_by_view[pulse['view_id']].append(pulse)
+    for vid, rows in rows_by_view.items():
+        for event, pulse in _match_rows(rows, pulses_by_view[vid]):
+            linked[id(event)] = pulse
+            matched.add(id(pulse))
+            names[vid].append(event)
     for pulse in pulses:
         view = by_id[pulse['view_id']]
+        if id(pulse) in matched:
+            continue
         if pulse.get('timing_unconfirmed'):
             doubts.append(_counter_doubt(view['id'], pulse, 'counter_timing_unconfirmed'))
             continue
-        nearby = [e for e in eligible if id(e) not in used and view_at(e['ts']) is view
-                  and abs(e['ts'] - pulse['ts']) <= 1.05]
-        if view.get('mode') == 'spectator':
-            # Feed highlighting describes the recording owner's participation,
-            # not the selected spectator. Use that selected row's counter time;
-            # a simultaneous third player's feed name cannot rename this view.
-            nearby = []
-        if nearby and len(nearby) == pulse['count']:
-            for event in nearby:
-                if event not in eligible:
-                    eligible.append(event)
-                linked[id(event)] = pulse
-                used.add(id(event))
-            names.setdefault(view['id'], []).extend(nearby)
-            continue
-        # A multi-kill jump does not reveal separate action times. Keep its
-        # mismatch for source review instead of fabricating repeated events.
-        if pulse['count'] != 1 or nearby or view.get('mode') != 'spectator':
-            doubts.append(_counter_doubt(view['id'], pulse, 'counter_feed_mismatch'))
-            continue
-        blocked = any(e.get('visual_role') in ('death', 'assist', 'self_death')
-                      and abs(e['ts'] - pulse['ts']) <= 1.05 for e in events)
-        if blocked and view.get('mode') != 'spectator':
+        if view.get('mode') != 'spectator' or pulse['count'] != 1:
             doubts.append(_counter_doubt(view['id'], pulse, 'counter_feed_mismatch'))
             continue
         token = store.digest([view['id'], pulse['ts'], pulse['before'], pulse['after']])[:16]
